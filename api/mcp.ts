@@ -68,7 +68,7 @@ async function getUserTweets(
   const params: Record<string, string> = {
     max_results: String(Math.min(Math.max(options.max_results ?? 10, 5), 100)),
     "tweet.fields":
-      "id,text,created_at,public_metrics,in_reply_to_user_id,referenced_tweets,entities,lang",
+      "id,text,created_at,public_metrics,in_reply_to_user_id,referenced_tweets,entities,lang,note_tweet",
   };
   if (excludes.length) params.exclude = excludes.join(",");
 
@@ -78,7 +78,7 @@ async function getUserTweets(
 
 async function getTweetMetrics(tweet_id: string) {
   const data = await xRequest(`/tweets/${encodeURIComponent(tweet_id)}`, {
-    "tweet.fields": "id,text,public_metrics,created_at,author_id,entities,lang",
+    "tweet.fields": "id,text,public_metrics,created_at,author_id,entities,lang,note_tweet",
   });
   if (!data.data) throw new Error(`Tweet not found: ${tweet_id}`);
   return data.data;
@@ -89,7 +89,8 @@ async function getTweetMetrics(tweet_id: string) {
 // ───────────────────────────────────────────────────────────────────────────
 
 const TWEET_FIELDS_FULL =
-  "id,text,created_at,public_metrics,in_reply_to_user_id,referenced_tweets,entities,lang,conversation_id,author_id";
+  "id,text,created_at,public_metrics,in_reply_to_user_id,referenced_tweets,entities,lang,conversation_id,author_id,note_tweet,attachments";
+const MEDIA_FIELDS = "media_key,type,url,preview_image_url,alt_text,duration_ms,width,height";
 const USER_FIELDS_FULL =
   "id,name,username,public_metrics,description,verified,profile_image_url,location,url";
 
@@ -98,26 +99,29 @@ function clampMaxResults(value: number | undefined, lo: number, hi: number, def:
   return Math.min(Math.max(v, lo), hi);
 }
 
-async function searchRecentTweets(query: string, max_results?: number) {
+async function searchRecentTweets(query: string, max_results?: number, next_token?: string) {
   if (!query || query.length < 2) throw new Error("query must be at least 2 chars");
-  const data = await xRequest(`/tweets/search/recent`, {
+  const params: Record<string, string> = {
     query,
     max_results: String(clampMaxResults(max_results, 10, 100, 10)),
     "tweet.fields": TWEET_FIELDS_FULL,
     expansions: "author_id",
     "user.fields": USER_FIELDS_FULL,
-  });
+  };
+  if (next_token) params.next_token = next_token;
+  const data = await xRequest(`/tweets/search/recent`, params);
   return { tweets: data.data ?? [], users: data.includes?.users ?? [], meta: data.meta };
 }
 
 async function lookupTweet(tweet_id: string) {
   const data = await xRequest(`/tweets/${encodeURIComponent(tweet_id)}`, {
     "tweet.fields": TWEET_FIELDS_FULL,
-    expansions: "author_id",
+    expansions: "author_id,attachments.media_keys",
     "user.fields": USER_FIELDS_FULL,
+    "media.fields": MEDIA_FIELDS,
   });
   if (!data.data) throw new Error(`Tweet not found: ${tweet_id}`);
-  return { tweet: data.data, author: data.includes?.users?.[0] };
+  return { tweet: data.data, author: data.includes?.users?.[0], media: data.includes?.media ?? [] };
 }
 
 async function lookupTweetsBatch(tweet_ids: string[]) {
@@ -130,10 +134,48 @@ async function lookupTweetsBatch(tweet_ids: string[]) {
   const data = await xRequest(`/tweets`, {
     ids: tweet_ids.join(","),
     "tweet.fields": TWEET_FIELDS_FULL,
-    expansions: "author_id",
+    expansions: "author_id,attachments.media_keys",
     "user.fields": USER_FIELDS_FULL,
+    "media.fields": MEDIA_FIELDS,
   });
-  return { tweets: data.data ?? [], users: data.includes?.users ?? [], errors: data.errors ?? [] };
+  return {
+    tweets: data.data ?? [],
+    users: data.includes?.users ?? [],
+    media: data.includes?.media ?? [],
+    errors: data.errors ?? [],
+  };
+}
+
+// Every reply in a post's conversation (the last 7 days, X's recent-search
+// window), oldest first, following pages up to max_results.
+async function getTweetReplies(tweet_id: string, max_results?: number) {
+  const root = await lookupTweet(tweet_id);
+  const conv = root.tweet.conversation_id ?? tweet_id;
+  const cap = clampMaxResults(max_results, 10, 500, 100);
+  const replies: any[] = [];
+  const users = new Map<string, any>();
+  let token: string | undefined;
+  do {
+    const page = await searchRecentTweets(
+      `conversation_id:${conv}`,
+      Math.min(100, Math.max(10, cap - replies.length)),
+      token
+    );
+    for (const t of page.tweets) if (t.id !== conv) replies.push(t);
+    for (const u of page.users) users.set(u.id, u);
+    token = page.meta?.next_token;
+  } while (token && replies.length < cap);
+  replies.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  const by = (id: string) => users.get(id)?.username;
+  return {
+    root: root.tweet,
+    root_author: root.author,
+    root_media: root.media,
+    reply_count: replies.length,
+    more_available: Boolean(token),
+    window_note: "X's recent search only reaches the last 7 days; older replies are not returned.",
+    replies: replies.map((t) => ({ ...t, author_username: by(t.author_id) })),
+  };
 }
 
 async function lookupUsersBatch(usernames: string[]) {
@@ -307,6 +349,10 @@ const TOOLS = [
           minimum: 10,
           maximum: 100,
         },
+        next_token: {
+          type: "string",
+          description: "meta.next_token from the previous page, to get the next page",
+        },
       },
       required: ["query"],
     },
@@ -314,11 +360,29 @@ const TOOLS = [
   {
     name: "lookup_tweet",
     description:
-      "Full tweet lookup by ID — returns tweet text, public_metrics, referenced_tweets, conversation_id, plus the author user object via expansion. Richer than get_tweet_metrics. Use when you need the full tweet content (e.g. to summarize a watchlist post Scout or Listener referenced).",
+      "Full tweet lookup by ID — returns the whole tweet text (long posts included, never cut at 280 characters), attached media, public_metrics, referenced_tweets, conversation_id, plus the author user object via expansion. Richer than get_tweet_metrics. Use when you need the full tweet content (e.g. to summarize a watchlist post Scout or Listener referenced).",
     inputSchema: {
       type: "object",
       properties: {
         tweet_id: { type: "string", description: "Numeric tweet ID" },
+      },
+      required: ["tweet_id"],
+    },
+  },
+  {
+    name: "get_tweet_replies",
+    description:
+      "Get a post together with every reply in its conversation (the comments), oldest first, each with its author's username, following pages up to max_results. Use this to read a post's comments (e.g. prompts people share in replies). X's recent search only reaches the last 7 days, so replies older than that are not returned.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tweet_id: { type: "string", description: "Numeric ID of the post (any tweet in the conversation works)" },
+        max_results: {
+          type: "number",
+          description: "Most replies to return (10-500, default 100)",
+          minimum: 10,
+          maximum: 500,
+        },
       },
       required: ["tweet_id"],
     },
@@ -501,10 +565,13 @@ async function callTool(name: string, args: any) {
       data = await getTweetMetrics(args.tweet_id);
       break;
     case "search_recent_tweets":
-      data = await searchRecentTweets(args.query, args.max_results);
+      data = await searchRecentTweets(args.query, args.max_results, args.next_token);
       break;
     case "lookup_tweet":
       data = await lookupTweet(args.tweet_id);
+      break;
+    case "get_tweet_replies":
+      data = await getTweetReplies(args.tweet_id, args.max_results);
       break;
     case "lookup_tweets_batch":
       data = await lookupTweetsBatch(args.tweet_ids);
@@ -537,8 +604,27 @@ async function callTool(name: string, args: any) {
       throw new Error(`Unknown tool: ${name}`);
   }
   return {
-    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+    content: [{ type: "text", text: JSON.stringify(withFullText(data), null, 2) }],
   };
+}
+
+// Long posts (over 280 characters) come back from X with `text` cut short and
+// the whole post in `note_tweet.text`. Put the whole post in `text` everywhere,
+// so no caller ever reads a truncated post.
+function withFullText(value: any): any {
+  if (Array.isArray(value)) return value.map(withFullText);
+  if (value && typeof value === "object") {
+    const out: any = {};
+    for (const [k, v] of Object.entries(value)) out[k] = withFullText(v);
+    if (typeof out.note_tweet?.text === "string") {
+      out.text = out.note_tweet.text;
+      out.long_post = true;
+      if (out.note_tweet.entities) out.entities = out.note_tweet.entities;
+      delete out.note_tweet;
+    }
+    return out;
+  }
+  return value;
 }
 
 // ───────────────────────────────────────────────────────────────────────────
